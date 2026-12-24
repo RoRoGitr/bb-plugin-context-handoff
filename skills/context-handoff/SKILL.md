@@ -5,7 +5,7 @@ description: Respond to an automatic Context Handoff checkpoint request, confirm
 
 # Context Handoff
 
-The user controls handoff with the per-thread switch above the chat input: enabling below 20% arms a handoff at 30% of the reported context window; enabling at or above 20% requests the next safe stopping point. Continuations are direct children of the original, start enabled, and hand off at 30%. Do not enable it or initiate a handoff yourself.
+The user controls handoff with the per-thread switch above the chat input: enabling below 20% arms a handoff at 30% of the reported context window; enabling at or above 20% requests the next safe stopping point. Continuations open as standalone threads, start enabled, and hand off at 30%. The plugin archives a previous part after the continuation confirms the notes in the same workspace and BB reports the old thread has no pending work. Archived parts remain available for reference. Do not enable it or initiate a handoff yourself.
 
 ## In the thread that hands off
 

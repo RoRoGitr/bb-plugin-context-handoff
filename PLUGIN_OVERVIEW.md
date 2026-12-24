@@ -34,7 +34,7 @@ A request never cuts off a turn or a tool. It waits for the current turn, and th
 
 The agent saves the original request and plan in `PLAN.md`, and its progress, decisions and next step in `HANDOFF.md`, inside a `.handoff` folder in the workspace. The plugin then starts a new thread with the same workspace and provider. That thread must read the notes and confirm their checkpoint with `bb context-handoff resume` before it does any work, and the old thread shows a link to it.
 
-The new thread starts with the switch on, so a long task keeps handing off at 30%. Every new part is a direct child of the first thread, so nesting stays one level deep.
+The new thread starts with the switch on, so a long task keeps handing off at 30%. Each new part opens as a standalone thread. BB archives the previous thread after the new one confirms the notes and the old one has no pending work. Archived threads can still be opened for reference.
 
 ## Requirements
 

@@ -24,6 +24,7 @@
     "server.ts",
     "app.tsx",
     "server.test.ts",
+    "genui.test.ts",
     "app.test.tsx"
   ]
 }

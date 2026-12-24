@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { registerGenuiAudience } from "./genui";
 
 export const STAGES = ["watching", "preparing", "handed-off"] as const;
 export type Stage = (typeof STAGES)[number];
@@ -91,6 +92,7 @@ export const timing = {
 
 /** Plugin storage keys of pending "run ready again" reminders, by thread. */
 const REMINDER_PREFIX = "reminder/";
+const ARCHIVE_PREFIX = "archive-after-handoff/";
 const SWITCHED_OFF_MESSAGE = "Not handed off: automatic handoff was switched off while the next part was starting, so that part was cancelled. Continue in this thread.";
 
 /** Queued-message states that mean BB will run the thread again by itself. */
@@ -365,6 +367,12 @@ export default async function plugin(bb: BbPluginApi) {
         "Allow safe handoffs at 30% of the context window. Enabling at or above 20% requests the next safe stopping point after the current turn.",
       default: true,
     },
+    autoArchive: {
+      type: "boolean",
+      label: "Archive threads after handoff",
+      description: "Archive a previous thread once its standalone continuation confirms the notes and BB shows no pending work.",
+      default: true,
+    },
     docsDir: {
       type: "string",
       label: "Notes folder",
@@ -392,6 +400,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Threads with a handoff step in progress. */
   const inFlight = new Set<string>();
+  const archiving = new Set<string>();
   const lastChecked = new Map<string, number>();
   /** When a pending switch-on request was last tried, by thread. */
   const lastNudged = new Map<string, number>();
@@ -1145,7 +1154,6 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       next = await bb.sdk.threads.spawn({
         projectId: thread.projectId,
-        parentThreadId: state.chainId,
         environment:
           thread.environmentId === null
             ? { type: "project-default" }
@@ -1174,6 +1182,9 @@ export default async function plugin(bb: BbPluginApi) {
           part,
           previousThreadId: threadId,
           createdByOp: op,
+          // Creation-only opt-in. Never infer it in readState or add it on
+          // resume, adoption, switch changes or writes to the source.
+          genuiHandoffOp: op,
           ...(state.checkpointId === null ? {} : { parentCheckpointId: state.checkpointId }),
         },
       });
@@ -1289,13 +1300,101 @@ export default async function plugin(bb: BbPluginApi) {
     if (source.checkpointId !== null && checkpoint !== source.checkpointId) {
       return no(`"${checkpoint || "(none)"}" is not this handoff's checkpoint id. Read HANDOFF.md again and run \`bb context-handoff resume <id>\` with the id from its first line, \`Checkpoint: <id>\`. If that line is missing or the command says the same again, stop and tell the user in one line that the notes are not from the latest checkpoint: they can have @thread:${sourceId} rewrite HANDOFF.md and then ask you to run resume again, or archive this thread to cancel the handoff.`);
     }
+    const shouldArchive = cached.enabled && cached.autoArchive && own.createdByOp !== null &&
+      self.parentThreadId === null && self.lifecycleOwnerThreadId === null;
+    if (shouldArchive) {
+      // Persist the request before recording confirmation. The archive check requires both confirmations.
+      try {
+        await bb.storage.kv.set(ARCHIVE_PREFIX + sourceId, threadId);
+      } catch (error) {
+        bb.log.warn(`Context handoff: could not queue archive for ${sourceId}: ${errorMessage(error)}`);
+      }
+    }
     // The earlier thread first, so a failure here is simply retried.
     await confirmOnSource(sourceId, threadId);
     spawned.set(sourceId, threadId);
     await saveState(threadId, { confirmed: true });
+    if (shouldArchive) void checkArchive(sourceId);
     bb.log.info(`Context handoff: ${threadId} confirmed checkpoint ${source.checkpointId ?? "(none)"} from ${sourceId}.`);
     await publish(sourceId);
     return { ok: true, message: `${RESUME_MARKER} Confirmed as part ${own.part} of @thread:${sourceId}. Continue from the next step in HANDOFF.md.` };
+  }
+
+
+  function idleForArchive(thread: Awaited<ReturnType<typeof bb.sdk.threads.get>>): boolean {
+    return thread.archivedAt === null && thread.pinnedAt === null &&
+      thread.status === "idle" && thread.runtime.displayStatus === "idle" &&
+      thread.queuedMessageCount === 0 && thread.activeBackgroundAgentCount === 0;
+  }
+
+  /** A confirmed handoff can outlive this process and the old thread's last turn. */
+  async function checkArchive(threadId: string): Promise<void> {
+    if (disposed || !cached.enabled || !cached.autoArchive || inFlight.has(threadId) || archiving.has(threadId)) return;
+    archiving.add(threadId);
+    const key = ARCHIVE_PREFIX + threadId;
+    try {
+      const nextId = await bb.storage.kv.get<string>(key);
+      if (typeof nextId !== "string") return;
+      const [source, next, sourceState, nextState] = await Promise.all([
+        bb.sdk.threads.get({ threadId }),
+        bb.sdk.threads.get({ threadId: nextId }),
+        loadState(threadId),
+        loadState(nextId),
+      ]);
+      if (source.archivedAt !== null || next.archivedAt !== null || next.parentThreadId !== null ||
+        next.lifecycleOwnerThreadId !== null || source.projectId !== next.projectId ||
+        nextState.abandoned || nextState.previousThreadId !== threadId ||
+        (sourceState.nextThreadId !== null && sourceState.nextThreadId !== nextId)) {
+        await bb.storage.kv.delete(key);
+        return;
+      }
+      if (!sourceState.nextConfirmed || sourceState.nextThreadId !== nextId || !nextState.confirmed ||
+        !idleForArchive(source) || source.environmentId === null || source.environmentId !== next.environmentId ||
+        (next.status !== "active" && next.status !== "idle")) return;
+
+      const [interactions, queued, terminals, descendants, cascade] = await Promise.all([
+        bb.sdk.threads.interactions.list({ threadId }),
+        bb.sdk.threads.queuedMessages.list({ threadId }),
+        bb.sdk.terminals.list({ scope: { kind: "thread", threadId } }),
+        bb.sdk.threads.experimental_listDescendants({ threadIds: [threadId], includeHidden: true }),
+        bb.sdk.threads.experimental_listCascade({ threadIds: [threadId], action: "archive" }),
+      ]);
+      const children = descendants.threads.find((row) => row.threadId === threadId);
+      const dependents = cascade.threads.find((row) => row.threadId === threadId);
+      if (interactions.length > 0 || queued.length > 0 || terminals.sessions.some((session) => session.status !== "exited") ||
+        !children || children.descendantIds.length > 0 || !dependents ||
+        dependents.cascadeThreadIds.some((id) => id !== threadId)) return;
+
+      // Recheck live state after the related-work reads, close to the archive call.
+      const [current, continuation] = await Promise.all([
+        bb.sdk.threads.get({ threadId }),
+        bb.sdk.threads.get({ threadId: nextId }),
+      ]);
+      if (disposed || !cached.enabled || !cached.autoArchive || inFlight.has(threadId) ||
+        !idleForArchive(current) || current.updatedAt !== source.updatedAt ||
+        current.environmentId !== source.environmentId || continuation.environmentId !== current.environmentId ||
+        continuation.archivedAt !== null || continuation.parentThreadId !== null ||
+        continuation.lifecycleOwnerThreadId !== null ||
+        (continuation.status !== "active" && continuation.status !== "idle")) return;
+      await bb.sdk.threads.archive({ threadId });
+      await bb.storage.kv.delete(key);
+      bb.log.info(`Context handoff: archived ${threadId} after confirmation by ${nextId}.`);
+    } catch (error) {
+      if (httpStatus(error) === 404) {
+        await bb.storage.kv.delete(key).catch(() => undefined);
+      } else if (!disposed) {
+        bb.log.warn(`Context handoff: archive check for ${threadId} failed: ${errorMessage(error)}`);
+      }
+    } finally {
+      archiving.delete(threadId);
+    }
+  }
+
+  async function checkPendingArchives(): Promise<void> {
+    if (disposed || !cached.enabled || !cached.autoArchive) return;
+    for (const key of await bb.storage.kv.list(ARCHIVE_PREFIX)) {
+      await checkArchive(key.slice(ARCHIVE_PREFIX.length));
+    }
   }
 
   /** Whether a thread other than `selfId` already confirmed as the continuation of `sourceId`. */
@@ -1434,8 +1533,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on("thread.idle", ({ thread }) => {
+    void checkArchive(thread.id);
     if (isEligible(thread)) check(thread.id);
   });
+  // A terminal or queued message can clear without a new thread.idle event.
+  bb.background.schedule("archive-handed-off-threads", "* * * * *", checkPendingArchives);
   // Context is sampled at most every 5s per active thread; idle is a backstop.
   bb.events.on("experimental_thread.events", ({ thread }) => {
     if (!cached.enabled || !isEligible(thread) || thread.status !== "active") return;
@@ -1476,15 +1578,19 @@ export default async function plugin(bb: BbPluginApi) {
     });
   };
   bb.events.on("thread.archived", ({ thread }) => {
+    void bb.storage.kv.delete(ARCHIVE_PREFIX + thread.id).catch(() => undefined);
     later(timing.archiveGraceMs, () => onRemoved(thread.id, true));
   });
   bb.events.on("thread.deleted", ({ thread }) => {
     void bb.storage.kv.delete(`${REMINDER_PREFIX}${thread.id}`).catch(() => undefined);
+    void bb.storage.kv.delete(ARCHIVE_PREFIX + thread.id).catch(() => undefined);
     lastChecked.delete(thread.id);
     lastNudged.delete(thread.id);
     spawned.delete(thread.id);
     onRemoved(thread.id, false);
   });
+
+  registerGenuiAudience(bb, () => cached.enabled);
 
   bb.agents.configure((ctx) => {
     const state = readState(ctx.thread.id, ctx.pluginMetadata);
@@ -1618,6 +1724,7 @@ export default async function plugin(bb: BbPluginApi) {
     lastChecked.clear();
     lastNudged.clear();
     spawned.clear();
+    archiving.clear();
     inFlight.clear();
   });
 }

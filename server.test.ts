@@ -83,6 +83,8 @@ async function loadHost(options: Options = {}) {
   const metadata = new Map<string, Metadata>([
     [THREAD_ID, { enabled: true, ...(options.metadata ?? {}) }],
   ]);
+  const archives: string[] = [];
+  const archiveWork = { interaction: false, queued: false, terminal: false, child: false, dependent: false };
   const sends: { threadId: string; text: string; mode: string }[] = [];
   const spawns: Record<string, unknown>[] = [];
   /** Threads spawn created, as BB would list them. */
@@ -115,6 +117,8 @@ async function loadHost(options: Options = {}) {
     parentThreadId: null,
     visibility: "visible",
     archivedAt: null,
+    status: "idle",
+    runtime: { displayStatus: "idle" },
     sectionId: "sec_1",
     ...options.thread,
   });
@@ -136,17 +140,30 @@ async function loadHost(options: Options = {}) {
   }
   const { bb, harness } = createFakePluginHost({
     pluginId: "context-handoff",
-    ...(options.settings ? { settings: options.settings } : {}),
+    settings: { autoArchive: false, ...options.settings },
     sdk: {
+      terminals: { list: async () => ({ sessions: archiveWork.terminal ? [{ status: "running" }] : [] }) },
       threads: {
-        interactions: { list: async () => options.pendingInteraction ? [{ id: "question_1", type: "user_question" }] : [] },
+        archive: async ({ threadId }: { threadId: string }) => {
+          live(threadId);
+          archives.push(threadId);
+          (created.get(threadId) ?? thread).archivedAt = Date.now();
+          return { ok: true, archivedThreadIds: [threadId] };
+        },
+        experimental_listDescendants: async ({ threadIds }: { threadIds: string[] }) => ({
+          threads: threadIds.map(threadId => ({ threadId, descendantIds: archiveWork.child ? ["thr_child"] : [] })),
+        }),
+        experimental_listCascade: async ({ threadIds }: { threadIds: string[] }) => ({
+          threads: threadIds.map(threadId => ({ threadId, cascadeThreadIds: archiveWork.dependent ? ["thr_dependent"] : [] })),
+        }),
+        interactions: { list: async () => options.pendingInteraction || archiveWork.interaction ? [{ id: "question_1", type: "user_question" }] : [] },
         get: async ({ threadId }: { threadId: string }) => {
           live(threadId);
           return created.get(threadId) ?? { ...thread, id: threadId };
         },
         queuedMessages: {
           list: async ({ threadId }: { threadId: string }) =>
-            Array.from({ length: created.get(threadId)?.queuedMessageCount ?? 0 }, (_, i) => ({ id: `q_${i}`, state: options.queueState ?? "scheduled" })),
+            Array.from({ length: archiveWork.queued ? 1 : created.get(threadId)?.queuedMessageCount ?? 0 }, (_, i) => ({ id: `q_${i}`, state: options.queueState ?? "scheduled" })),
         },
         experimental_listPluginMetadata: async ({ threadIds }: { threadIds: string[] }) => ({
           // Includes archived and deleted threads, as BB documents.
@@ -202,13 +219,16 @@ async function loadHost(options: Options = {}) {
           sends.push({ threadId: args.threadId, text: args.input[0]!.text, mode: args.mode });
           return { delivery: "sent" };
         },
-        spawn: async (args: { projectId: string; parentThreadId?: string; pluginMetadata?: Metadata }) => {
+        spawn: async (args: { projectId: string; environment?: { environmentId?: string }; parentThreadId?: string; pluginMetadata?: Metadata }) => {
           await options.beforeSpawn?.();
           if (failures.spawn === "refused") throw new Error("connection reset");
           if (failures.spawn === "rejected") throw httpError(400, "Unknown environment provider");
           spawns.push(args as unknown as Record<string, unknown>);
           const id = addThread(args.pluginMetadata ?? {}, options.spawnStatus ?? "active", options.spawnQueued ?? 0, args.projectId);
-          created.get(id)!.parentThreadId = args.parentThreadId ?? null;
+          const row = created.get(id)!;
+          row.parentThreadId = args.parentThreadId ?? null;
+          row.environmentId = args.environment?.environmentId ?? null;
+          row.runtime.displayStatus = row.status;
           await options.duringSpawn?.(id);
           if (failures.spawn === "lost") throw new Error("connection reset");
           if (options.spawnRemoved) deleted.add(id);
@@ -239,7 +259,7 @@ async function loadHost(options: Options = {}) {
     deleted.add(threadId);
     metadata.delete(threadId);
   }
-  return { harness, metadata, sends, spawns, created, deleted, addThread, purge, usage, failures, thread };
+  return { harness, metadata, sends, spawns, created, deleted, addThread, purge, usage, failures, thread, archives, archiveWork };
 }
 
 type Host = Awaited<ReturnType<typeof loadHost>>;
@@ -905,6 +925,111 @@ describe("context-handoff.usable-continuation", () => {
     await resume(host, CHECKPOINT);
     await archive(host, NEXT_ID);
     expect(await view(host)).toMatchObject({ stage: "handed-off", nextThreadId: NEXT_ID, next: "confirmed" });
+  });
+});
+
+
+describe("context-handoff.safe archive", () => {
+  const start = () => loadHost({ metadata: PREPARING, settings: { autoArchive: true } });
+
+  it("waits for checkpoint confirmation and for the old turn to finish", async () => {
+    const host = await start();
+    host.thread.status = "active";
+    host.thread.runtime.displayStatus = "active";
+    expect(output(await ready(host))).toContain(SUCCESS_MARKER);
+    expect(output(await resume(host, "wrong"))).not.toContain(RESUME_MARKER);
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([]);
+
+    expect(output(await resume(host, CHECKPOINT))).toContain(RESUME_MARKER);
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([]);
+
+    host.thread.status = "idle";
+    host.thread.runtime.displayStatus = "idle";
+    await idle(host, host.thread);
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    await waitFor(() => host.archives.length === 1);
+    expect(host.archives).toEqual([THREAD_ID]);
+    expect(host.created.get(NEXT_ID)!.archivedAt).toBeNull();
+  });
+
+  it.each([
+    ["a question", (host: Host) => { host.archiveWork.interaction = true; }],
+    ["a queued message", (host: Host) => { host.archiveWork.queued = true; }],
+    ["a terminal", (host: Host) => { host.archiveWork.terminal = true; }],
+    ["a nested thread", (host: Host) => { host.archiveWork.child = true; }],
+    ["a lifecycle dependent", (host: Host) => { host.archiveWork.dependent = true; }],
+    ["a background agent", (host: Host) => { host.thread.activeBackgroundAgentCount = 1; }],
+    ["a pinned thread", (host: Host) => { host.thread.pinnedAt = 123; }],
+    ["a failed continuation", (host: Host) => { host.created.get(NEXT_ID)!.status = "error"; }],
+    ["a different workspace", (host: Host) => { host.created.get(NEXT_ID)!.environmentId = "env_other"; }],
+  ] as const)("keeps the old thread open with %s", async (_reason, blockArchive) => {
+    const host = await start();
+    await ready(host);
+    blockArchive(host);
+    expect(output(await resume(host, CHECKPOINT))).toContain(RESUME_MARKER);
+    await settle();
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([]);
+  });
+
+  it("leaves the old thread open when a safety check fails or the thread starts work during the check", async () => {
+    const host = await start();
+    await ready(host);
+    host.harness.sdk.stub("threads.experimental_listCascade", async () => { throw new Error("unavailable"); });
+    expect(output(await resume(host, CHECKPOINT))).toContain(RESUME_MARKER);
+    await settle();
+    expect(host.archives).toEqual([]);
+
+    host.harness.sdk.stub("threads.experimental_listCascade", async () => {
+      host.thread.status = "active";
+      host.thread.runtime.displayStatus = "active";
+      return { threads: [{ threadId: THREAD_ID, cascadeThreadIds: [] }] };
+    });
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([]);
+  });
+
+  it("preserves pending archiving across reload and retries when the terminal closes", async () => {
+    const host = await start();
+    await ready(host);
+    host.archiveWork.terminal = true;
+    await resume(host, CHECKPOINT);
+    await settle();
+    expect(host.archives).toEqual([]);
+    await reload(host);
+    host.archiveWork.terminal = false;
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([THREAD_ID]);
+    // Opening the old thread again after a completed archive must stay manual.
+    host.thread.archivedAt = null;
+    await resume(host, CHECKPOINT);
+    await host.harness.behavior.runSchedule("archive-handed-off-threads");
+    expect(host.archives).toEqual([THREAD_ID]);
+  });
+
+  it("archives the previous part across eleven standalone handoffs in the same workspace", async () => {
+    const host = await start();
+    let source = host.thread;
+    for (let part = 2; part <= 12; part++) {
+      if (part > 2) await idle(host, source);
+      const checkpoint = host.metadata.get(source.id)!.checkpointId as string;
+      const result = await host.harness.behavior.runCli(["ready"], { threadId: source.id });
+      expect(output(result)).toContain(SUCCESS_MARKER);
+      const nextId = host.metadata.get(source.id)!.nextThreadId as string;
+      expect(output(await resume(host, checkpoint, nextId))).toContain(RESUME_MARKER);
+      await host.harness.behavior.runSchedule("archive-handed-off-threads");
+      await waitFor(() => source.archivedAt !== null);
+      expect(host.archives.at(-1)).toBe(source.id);
+      source = host.created.get(nextId)!;
+      expect(source).toMatchObject({ parentThreadId: null, archivedAt: null, environmentId: ENV_ID });
+      expect(host.metadata.get(nextId)).toMatchObject({ chainId: THREAD_ID, part, confirmed: true });
+      source.status = "idle";
+      source.runtime.displayStatus = "idle";
+    }
+    expect(host.archives).toHaveLength(11);
+    expect(host.metadata.get(THREAD_ID)!.nextConfirmed).toBe(true);
   });
 });
 
@@ -1708,11 +1833,16 @@ describe("percentage handoff policy", () => {
     expect(host.sends).toHaveLength(1);
     expect(host.sends[0]!.text).toContain("including its verification");
   });
-  it("keeps parts 2 and 3 beneath the original and automatically on", async () => {
+  it("keeps parts 2 and 3 standalone and automatically on", async () => {
     const host = await loadHost();
     await idle(host);
     expect(output(await ready(host))).toContain(SUCCESS_MARKER);
-    expect(host.spawns[0]).toMatchObject({ parentThreadId: THREAD_ID, pluginMetadata: { enabled: true } });
+    expect(host.spawns[0]).not.toHaveProperty("parentThreadId");
+    expect(host.spawns[0]).toMatchObject({ pluginMetadata: { enabled: true } });
+    const firstOp = host.metadata.get(THREAD_ID)!.handoffOp;
+    expect(firstOp).toEqual(expect.any(String));
+    expect(host.metadata.get(THREAD_ID)).not.toHaveProperty("genuiHandoffOp");
+    expect(host.spawns[0]).toMatchObject({ pluginMetadata: { createdByOp: firstOp, genuiHandoffOp: firstOp } });
     expect(output(await resume(host, host.metadata.get(THREAD_ID)!.checkpointId as string))).toContain(RESUME_MARKER);
     host.usage.tokens = 149_999;
     await idle(host, host.created.get(NEXT_ID));
@@ -1721,6 +1851,12 @@ describe("percentage handoff policy", () => {
     await idle(host, host.created.get(NEXT_ID));
     expect(host.sends.filter(s => s.threadId === NEXT_ID)).toHaveLength(1);
     expect(output(await host.harness.behavior.runCli(["ready"], { threadId: NEXT_ID }))).toContain(SUCCESS_MARKER);
-    expect(host.spawns[1]).toMatchObject({ parentThreadId: THREAD_ID, pluginMetadata: { enabled: true, part: 3, previousThreadId: NEXT_ID } });
+    expect(host.spawns[1]).not.toHaveProperty("parentThreadId");
+    expect(host.spawns[1]).toMatchObject({ pluginMetadata: { enabled: true, part: 3, previousThreadId: NEXT_ID } });
+    const secondOp = host.metadata.get(NEXT_ID)!.handoffOp;
+    expect(secondOp).toEqual(expect.any(String));
+    expect(secondOp).not.toEqual(firstOp);
+    expect(host.spawns[1]).toMatchObject({ pluginMetadata: { createdByOp: secondOp, genuiHandoffOp: secondOp } });
+    expect(host.metadata.get(NEXT_ID)!.genuiHandoffOp).toBe(firstOp);
   });
 });
